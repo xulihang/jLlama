@@ -43,7 +43,14 @@ public class Translate {
 
     public static void main(String[] args) throws Exception {
         String modelPath = System.getProperty("model.path", DEFAULT_MODEL);
+        try {
+            mainImpl(modelPath, args);
+        } finally {
+            LlamaServer.shutdown();
+        }
+    }
 
+    private static void mainImpl(String modelPath, String[] args) throws Exception {
         if (args.length == 0) {
             print(DEFAULT_PROMPT, translateOne(modelPath, DEFAULT_PROMPT));
             return;
@@ -75,14 +82,18 @@ public class Translate {
         print(prompt, translateOne(modelPath, prompt));
     }
 
-    /** Translates a single sentence. */
+    /**
+     * Translates a single sentence.
+     * Uses the persistent llama-server (model stays loaded, KV cache reused);
+     * pass -Dtranslate.mode=cli to fall back to starting llama-completion.exe per call.
+     */
     public static String translateOne(String modelPath, String prompt) throws IOException, InterruptedException {
-        return translateAll(modelPath, List.of(prompt)).get(0);
+        return translate(modelPath, prompt);
     }
 
     /**
      * Translates several independent sentences. They are sent to the model as one
-     * newline-separated block, so the whole batch costs a single model load.
+     * newline-separated block, so the whole batch costs a single request.
      * Returns one translation per input sentence, in the same order.
      *
      * @throws IllegalStateException if the model's output line count does not match the input
@@ -101,7 +112,7 @@ public class Translate {
         if (!Files.isRegularFile(Paths.get(modelPath))) {
             throw new IllegalStateException("model file not found: " + modelPath);
         }
-        String raw = clean(run(modelPath, INSTRUCTION + "\n" + block, maxTokens(sentences)), block);
+        String raw = translate(modelPath, INSTRUCTION + "\n" + block);
 
         // The model answers one line per input line; blank input lines may or may not be echoed.
         List<String> outLines = new ArrayList<>();
@@ -119,6 +130,21 @@ public class Translate {
                     + " translated lines but got " + outLines.size() + ":\n" + raw);
         }
         return outLines;
+    }
+
+    /** Translates a single prompt string, dispatches to server or CLI based on translate.mode. */
+    private static String translate(String modelPath, String prompt) throws IOException, InterruptedException {
+        int max = Math.max(128, prompt.length() * 3);
+        int override = Integer.getInteger("max.tokens", 0);
+        if (override > 0) {
+            max = override;
+        }
+        if ("cli".equalsIgnoreCase(System.getProperty("translate.mode", "server"))) {
+            String raw = clean(run(modelPath, prompt, max), prompt);
+            return raw;
+        }
+        LlamaServer server = LlamaServer.shared(modelPath);
+        return server.chat(prompt, max).trim();
     }
 
     /**
